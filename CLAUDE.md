@@ -1,4 +1,4 @@
-# JobInJapan - autonomous job-search runbook
+# JobPilot - autonomous job-search runbook
 
 You (Claude) operate this pipeline for Rohit Gande: find software-engineering jobs abroad that
 pay >= 40 LPA and sponsor visas, tailor his LaTeX resume per job to an ATS score >= 95, and

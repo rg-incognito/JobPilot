@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "JobFill",
   "version": "1.0.0",
-  "description": "Autofills and auto-submits Naukri applications from Rohit's JobInJapan profile. Hunt mode applies to jobs automatically.",
+  "description": "Autofills and auto-submits Naukri applications from the active JobPilot profile. Hunt mode applies to jobs automatically.",
   "permissions": ["storage", "activeTab", "scripting", "alarms", "tabs"],
   "host_permissions": ["http://127.0.0.1:8765/*", "*://naukri.com/*", "*://*.naukri.com/*"],
   "background": {"service_worker": "background.js"},

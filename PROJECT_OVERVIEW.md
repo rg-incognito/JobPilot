@@ -1,4 +1,4 @@
-# JobInJapan — Project Overview
+# JobPilot — Project Overview
 
 > An automated system that finds software-engineering jobs abroad paying **≥ 40 LPA** (hard floor 30 LPA) with **visa sponsorship**. For each job it tailors Rohit Gande's LaTeX resume to the job description, writes a cover letter and fills in the application form. A human (Rohit) only ticks the consent boxes and clicks Submit.
 
