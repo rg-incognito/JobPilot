@@ -17,6 +17,15 @@ from ats_score import score, load_text  # noqa: E402
 CFG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 JD_DIR = ROOT / "data" / "jd"; JD_DIR.mkdir(parents=True, exist_ok=True)
 JOBS_CSV = ROOT / "data" / "jobs.csv"
+
+# --profile=NAME: search with profiles/NAME/search.json (own titles/countries/keywords) and write data/jobs_NAME.csv,
+# so the default (Rohit) pipeline and data/jobs.csv are untouched.
+PROFILE = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--profile=")), None)
+SEARCH = {}
+if PROFILE:
+    SEARCH = json.loads((ROOT / "profiles" / PROFILE / "search.json").read_text(encoding="utf-8"))
+    CFG = {**CFG, **{k: SEARCH[k] for k in ("target_countries", "title_include", "title_exclude") if k in SEARCH}}
+    JOBS_CSV = ROOT / "data" / f"jobs_{PROFILE}.csv"
 FIELDS = ["job_id", "company", "title", "country", "location", "level", "req_years", "sponsorship", "base_ats_score",
           "salary", "url", "first_seen", "status", "tier", "notes"]
 
@@ -119,7 +128,8 @@ def main():
     only = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--company=")), None)
     companies = [c for c in csv.DictReader(open(ROOT / "data/companies.csv", encoding="utf-8"))
                  if c["ats"] != "manual" and (not only or c["company"].lower() == only.lower())]
-    master = load_text(str(ROOT / "resume/master.pdf")) if (ROOT / "resume/master.pdf").exists() else load_text(str(ROOT / "resume/master.tex"))
+    prof_pdf = next(iter(sorted((ROOT / "profiles" / PROFILE).glob("*.pdf"))), None) if PROFILE else None
+    master = load_text(str(prof_pdf)) if prof_pdf else load_text(str(ROOT / "resume/master.pdf")) if (ROOT / "resume/master.pdf").exists() else load_text(str(ROOT / "resume/master.tex"))
 
     existing = {}
     if JOBS_CSV.exists():
@@ -146,6 +156,20 @@ def main():
         return item
     with cf.ThreadPoolExecutor(16) as ex:
         candidates = list(ex.map(hydrate, candidates))
+    if SEARCH:
+        icm = [t for t in SEARCH.get("icm_terms", [])]
+        need = SEARCH.get("require_all_for_data_roles", [])
+        maxy = SEARCH.get("max_required_years", 99)
+        def keep(item):
+            c, j, country = item
+            t, d = j["title"].lower(), (j["desc"] or "").lower()
+            if any(re.search(r"\b%s\b" % re.escape(k), t) for k in icm):
+                return True
+            if not all(re.search(r"\b%s\b" % re.escape(k), d) for k in need):
+                return False   # data roles must mention Python and SQL in the JD
+            ry = required_years(j["desc"])
+            return not (ry != "" and ry > maxy)
+        candidates = [x for x in candidates if keep(x)]
 
     today, rows, new = date.today().isoformat(), {}, 0
     for c, j, country in candidates:
@@ -155,7 +179,7 @@ def main():
         level = "senior" if any(k in f" {j['title'].lower()} " for k in CFG["senior_keywords"]) else "mid"
         rows[j["id"]] = {
             "job_id": j["id"], "company": c["company"], "title": j["title"], "country": country, "location": j["location"],
-            "level": level, "req_years": required_years(desc), "sponsorship": sponsorship(desc), "base_ats_score": score(master, desc, j["title"])["score"],
+            "level": level, "req_years": required_years(desc), "sponsorship": "n/a" if PROFILE else sponsorship(desc), "base_ats_score": score(master, desc, j["title"])["score"],
             "salary": j.get("salary", ""), "url": j["url"], "first_seen": old["first_seen"] if old else today,
             "status": old["status"] if old else "new", "tier": c["tier"], "notes": old["notes"] if old else "",
         }

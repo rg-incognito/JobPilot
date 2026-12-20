@@ -1,0 +1,12 @@
+{
+  "_note": "Used by: python src/fetch_jobs.py --profile=dakshata  -> data/jobs_dakshata.csv. Databricks is a nice-to-have keyword only (not a confirmed skill), never claim it.",
+  "target_countries": {
+    "India": ["india", "pune", "bengaluru", "bangalore", "mumbai", "hyderabad", "chennai", "gurgaon", "gurugram", "noida", "delhi", "kolkata", "ahmedabad", "remote - india", "india remote"]
+  },
+  "title_include": ["varicent", "icm", "spm", "incentive compensation", "sales performance", "compensation analyst", "data analyst", "data engineer", "analytics engineer", "bi developer", "bi engineer", "business intelligence", "reporting analyst", "data developer", "etl developer", "sql developer", "python developer", "databricks"],
+  "title_exclude": ["senior", "sr.", "sr ", "lead", "staff", "principal", "manager", "director", "head of", "vp ", "intern", "internship", "trainee", "graduate", "new grad", "student", "scientist", "sales", "marketing", "recruit", "devops", "reliability", "qa ", " qa", "test", "architect"],
+  "icm_terms": ["varicent", "icm", "spm", "incentive compensation", "sales performance", "sales compensation"],
+  "require_all_for_data_roles": ["python", "sql"],
+  "prefer_keywords": ["databricks", "varicent", "icm"],
+  "max_required_years": 4
+}

@@ -8,6 +8,25 @@
   if (window.__naukrifill) return;
   window.__naukrifill = true;
 
+  // All calls to the local server go through the background service worker (page-context fetches to
+  // http://127.0.0.1 from https://naukri.com can be blocked by Chrome). Same shape as fetch(): {ok, status, json()}.
+  const SRV = 'http://127.0.0.1:8765';
+  function srvFetch(url, opts = {}) {
+    const path = String(url).replace(SRV, '');
+    let body;
+    if (opts.body !== undefined) { try { body = JSON.parse(opts.body); } catch { body = opts.body; } }
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage({ type: 'srv', path, method: opts.method || 'GET', body }, (res) => {
+          if (chrome.runtime.lastError || !res || res.status === 0) {
+            return reject(new Error(chrome.runtime.lastError?.message || res?.error || 'server unreachable'));
+          }
+          resolve({ ok: res.ok, status: res.status, json: async () => res.data });
+        });
+      } catch (e) { reject(e); }
+    });
+  }
+
   // ── State ────────────────────────────────────────────────────────────────
   const S = {
     ctx: null, running: false, panelRoot: null, panelShadow: null,
@@ -92,7 +111,11 @@
       new RegExp(y + '\\+', 'i'),                                     // 3+
       /2\+/i,
     ];
-    if (TECH_RX.test(t) && /how\s+many\s+years?|years?.{0,30}exp|exp.{0,30}years?|\bin\s+years?\b|years?\s+of\s+exp|\bno\.?\s+of\s+years?\b/i.test(t))
+    // Optional per-profile allowlist (profile.tech_exp_rx): only claim `yr` years for stacks the profile really has;
+    // anything else goes to Claude (which sees the real profile) or manual input instead of a blanket number.
+    let techOk = TECH_RX.test(t);
+    if (p.tech_exp_rx) { try { techOk = new RegExp(p.tech_exp_rx, 'i').test(t); } catch {} }
+    if (techOk && /how\s+many\s+years?|years?.{0,30}exp|exp.{0,30}years?|\bin\s+years?\b|years?\s+of\s+exp|\bno\.?\s+of\s+years?\b/i.test(t))
       return { key: 'tech_exp', value: String(yr), yr, pickRxs: expPickRxs(yr) };
 
     // ── Total experience (not tech-specific) ──
@@ -705,7 +728,7 @@
     if (!hasInp && !hasChips) {
       // Save full modal HTML to disk via server so we can inspect the real DOM structure
       const fullHtml = `<div class="MODAL_DEBUG">${modal.innerHTML}</div>`;
-      fetch('http://127.0.0.1:8765/save_debug', {
+      srvFetch('http://127.0.0.1:8765/save_debug', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -787,22 +810,47 @@
       }
 
       let m = matchQ(qText);
+      let naFallback = false;
 
       // If Claude is currently answering this question, poll for the reply
       if (S.pendingClaude?.qKey === qKey) {
         // Timeout: if Claude hasn't answered in 50s, give up and fall through to manual
         if (Date.now() - (S.pendingClaude.ts || 0) > 50000) {
-          huntLog('ERR', `Claude timeout — ${qText.slice(0, 55)} needs manual answer`, { job_idx: S.huntIdx, job_total: S.huntTotal });
-          status(`⏰ Claude timed out — answer manually`);
+          // Only AFTER the timeout, and only for single-choice chips: take the first option instead of stalling.
+          // (Never before the timeout: Claude, who sees the profile, gets the full window to answer first.)
+          const pend = S.pendingClaude;
           S.pendingClaude = null;
-          S.answeredQs.add(qKey); S.needs++;
-          S.running = false; return;
+          const firstChip = pend.type === 'chips' ? chips.find(c => isVis(c)) : null;
+          if (firstChip) {
+            huntLog('WAIT', `Claude timeout — ${qText.slice(0, 45)} → picking first option "${norm(firstChip.textContent).slice(0, 40)}"`,
+              { job_idx: S.huntIdx, job_total: S.huntTotal });
+            await sleep(200);
+            await clickChipAndSave(modal, firstChip);
+            S.answeredQs.add(qKey); S.filled++;
+            S.running = false; return;
+          }
+          if (pend.type === 'text' && hasInp) {
+            // Text question, nothing from cache or Claude: answer "NA" rather than stalling the application.
+            m = { key: 'claude_na', value: 'NA' };
+            naFallback = true;
+            huntLog('WAIT', `Claude timeout — ${qText.slice(0, 45)} → text fallback "NA"`, { job_idx: S.huntIdx, job_total: S.huntTotal });
+          } else {
+            huntLog('ERR', `Claude timeout — ${qText.slice(0, 55)} needs manual answer`, { job_idx: S.huntIdx, job_total: S.huntTotal });
+            status(`⏰ Claude timed out — answer manually`);
+            S.answeredQs.add(qKey); S.needs++;
+            S.running = false; return;
+          }
         }
-        try {
-          const r = await fetch(`http://127.0.0.1:8765/chatbot_answer?id=${encodeURIComponent(S.pendingClaude.id)}`);
+        if (!naFallback) try {
+          const r = await srvFetch(`http://127.0.0.1:8765/chatbot_answer?id=${encodeURIComponent(S.pendingClaude.id)}`);
           if (r.ok) {
             const data = await r.json();
-            const { answer } = data;
+            let { answer } = data;
+            if (data.flagged && S.pendingClaude.type === 'text') {
+              // Claude could not answer a free-text question: fall back to "NA" (typed through the normal text path)
+              answer = 'NA'; data.flagged = false;
+              huntLog('WAIT', `Q: ${qText.slice(0, 55)} → Claude has no answer — text fallback "NA"`, { job_idx: S.huntIdx, job_total: S.huntTotal });
+            }
             if (answer !== null && answer !== undefined) {
               // Skip flagged answers — Claude said it can't answer; mark as needs_input
               if (data.flagged) {
@@ -829,9 +877,14 @@
                     { job_idx: S.huntIdx, job_total: S.huntTotal });
                   S.running = false; return;
                 }
+                // Claude's reply matched no chip: do NOT fall through (that re-asked Claude forever)
+                huntLog('WAIT', `Q: ${qText.slice(0, 55)} → Claude "${String(answer).slice(0, 40)}" matches no option — needs manual input`,
+                  { job_idx: S.huntIdx, job_total: S.huntTotal });
+                S.answeredQs.add(qKey); S.needs++;
+                S.running = false; return;
               } else if (type === 'multi_chips') {
                 // Claude returns answers joined by ' | ' — click ALL matching checkboxes then Save once
-                const picks = norm(answer).split(/\s*\|\s*|\s*,\s*/g).map(s => s.toLowerCase().trim()).filter(Boolean);
+                const picks = norm(answer).split(String(answer).includes('|') ? /\s*\|\s*/g : /\s*,\s*/g).map(s => s.toLowerCase().trim()).filter(Boolean);
                 const toClick = [];
                 for (const lo of picks) {
                   const c = chips.find(c => low(c.textContent) === lo)
@@ -890,7 +943,12 @@
               S.running = false; return;
             }
           }
-        } catch { S.running = false; return; }
+        } catch {
+          // server restarting / network blip: keep polling until the 50s deadline instead of stalling
+          clearTimeout(S.claudePollTimer);
+          S.claudePollTimer = setTimeout(() => { if (S.pendingClaude) fillChatbotStep(modal); }, 3000);
+          S.running = false; return;
+        }
       }
 
       // MCQ / chips — always delegate to Claude; matchQ guesses are unreliable for multi-option questions
@@ -904,7 +962,7 @@
           huntLog('WAIT', `Q: ${qText.slice(0, 55)} → Claude (${optLabels.length} opts: ${optLabels.slice(0, 4).join(' | ')})`,
             { job_idx: S.huntIdx, job_total: S.huntTotal });
           try {
-            const r = await fetch('http://127.0.0.1:8765/chatbot_question', {
+            const r = await srvFetch('http://127.0.0.1:8765/chatbot_question', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ question: qText, options: optLabels, type: chipType, job_id: S.ctx?.job?.job_id || '' }),
             });
@@ -929,7 +987,7 @@
           if (!S.pendingClaude) {
             huntLog('WAIT', `Q: ${qText.slice(0, 55)} → asking Claude (text)`, { job_idx: S.huntIdx, job_total: S.huntTotal });
             try {
-              const r = await fetch('http://127.0.0.1:8765/chatbot_question', {
+              const r = await srvFetch('http://127.0.0.1:8765/chatbot_question', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ question: qText, options: [], type: 'text', job_id: S.ctx?.job?.job_id || '' }),
               });
@@ -1172,7 +1230,7 @@
 
   // Fire-and-forget log to terminal + in-page panel console
   function huntLog(level, msg, extra = {}) {
-    fetch('http://127.0.0.1:8765/hunt_log', {
+    srvFetch('http://127.0.0.1:8765/hunt_log', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ level, msg, ...extra }),
@@ -1375,7 +1433,7 @@
   async function startHunt() {
     let profileName = 'rohit';
     try {
-      const r = await fetch('http://127.0.0.1:8765/active_profile');
+      const r = await srvFetch('http://127.0.0.1:8765/active_profile');
       if (r.ok) profileName = (await r.json()).active || 'rohit';
     } catch {}
     await store.set({

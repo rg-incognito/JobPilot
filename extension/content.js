@@ -71,6 +71,13 @@
   // question text: walk up until an ancestor has text but no foreign form controls
   function questionText(el, members = [el]) {
     const set = new Set(members);
+    // bare text node/div directly before the control (no <label>)
+    for (let sib = el.previousElementSibling, n = 0; sib && n < 2; sib = sib.previousElementSibling, n++) {
+      if (/^(DIV|SPAN|P|B|STRONG|H\d)$/.test(sib.tagName) && !sib.querySelector("input,select,textarea") && !sib.closest(EXCLUDE_TEXT)) {
+        const t = norm(sib.textContent);
+        if (t) return t;
+      }
+    }
     let a = parentOf(el);
     for (let i = 0; a && i < 7; i++, a = parentOf(a)) {
       if (a === document.body || a === document.documentElement) break;
@@ -78,7 +85,7 @@
         .filter((c) => !set.has(c) && visibleish(c));
       if (foreign.length) break;
       const t = ownText(a, members);
-      if (t) return t.slice(0, 400);
+      if (t) return t;
     }
     return "";
   }
@@ -125,7 +132,8 @@
     const c = el.closest("[class*=required], [data-required=true]");
     if (c) return true;
     const p = parentOf(el), pp = p && parentOf(p);
-    return /\*/.test((pp || p || el).textContent || "") && /\*/.test(label || "") ;
+    const raw = ((el.labels && el.labels[0] && el.labels[0].textContent) || el.getAttribute("aria-label") || "") + " " + (label || "");
+    return /\*/.test((pp || p || el).textContent || "") && /\*/.test(raw);
   }
   const attrsOf = (el) => ["name", "id", "autocomplete", "data-automation-id", "data-qa", "data-testid"]
     .map((a) => (el.getAttribute(a) || "").toLowerCase()).filter(Boolean);
@@ -280,8 +288,9 @@
   function choose(texts, pick = [], a = "", avoid = null) {
     const c = texts.map((t, i) => ({ t: low(t), i }))
       .filter((o) => o.t && !/^(select|choose|please select|--|—|-)\b/.test(o.t) && !(avoid && avoid.test(o.t)));
-    for (const p of pick) { const m = c.find((o) => p.test(o.t)); if (m) return m.i; }
     const al = low(a);
+    if (al) { const ex = c.find((o) => o.t === al); if (ex) return ex.i; }
+    for (const p of pick) { const m = c.find((o) => p.test(o.t)); if (m) return m.i; }
     if (al) {
       const m = c.find((o) => o.t === al) || c.find((o) => o.t.startsWith(al)) || (al.length > 3 && c.find((o) => o.t.includes(al)));
       if (m) return m.i;
@@ -453,8 +462,11 @@
       const days = (P().notice_period_days || 60) + 1;
       return new Date(Date.now() + days * 864e5);
     }
-    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(a || "");
-    return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null;
+    const v = String(a || "").trim();
+    let m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v) || (/^(19|20)\d{6}$/.test(v) && /^(\d{4})(\d{2})(\d{2})$/.exec(v));
+    if (m) return new Date(+m[1], +m[2] - 1, +m[3]);
+    m = /^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/.exec(v) || /^(\d{2})(\d{2})(\d{4})$/.exec(v);
+    return m ? new Date(+m[3], +m[2] - 1, +m[1]) : null;
   }
   function dateFormats(el, d) {
     const ph = low(el.placeholder || "");
@@ -467,11 +479,13 @@
     const t = (el.type || "").toLowerCase();
     if (t === "number" || el.inputMode === "numeric") {
       const d = digits(a.replace(/,(\d{2}),/, "$1"));
+      if (d && ((el.min !== "" && +d < +el.min) || (el.max !== "" && +d > +el.max))) return null;
       return d || null;
     }
     if (t === "date") {
       if (ruleId === "notice") { const d = new Date(Date.now() + 60 * 864e5); return d.toISOString().slice(0, 10); }
-      return /^\d{4}-\d{2}-\d{2}$/.test(a) ? a : null;
+      const d = dateFor(a, ruleId, "");
+      return d && !isNaN(d) ? iso(d) : null;
     }
     if (t === "url" && !/^https?:/.test(a)) return null;
     if (t === "email" && !/@/.test(a)) return null;
@@ -851,10 +865,11 @@
     .some((f) => f.offsetWidth > 30 && f.offsetHeight > 30);
   function scheduleAutoSubmit() {
     if (S.autoSubmitted || window.top !== window) return;
+    if (!S.ctx || S.ctx.autosubmit !== true) return;
     clearTimeout(S.autoT);
     S.autoT = setTimeout(() => {
       const rep = S.report;
-      if (!rep || S.running || S.autoSubmitted || !alive()) return;
+      if (!rep || S.running || S.autoSubmitted || !alive() || !S.ctx || S.ctx.autosubmit !== true) return;
       const blockers = rep.needs.length + rep.consent.filter((c) => c.required).length;
       const btn = submitButton();
       if (blockers || !btn || visibleCaptcha() || rep.filled.length < 3) {
@@ -1027,8 +1042,9 @@
   const obs = new MutationObserver(() => {
     if (S.dead || !S.auto || S.runs > 40) return;
     if (!alive()) { retire(); return; }
-    clearTimeout(timer);
+    if (timer) return;   // throttle: one scan per window
     timer = setTimeout(() => {
+      timer = null;
       const fresh = collect().some((f) => !S.status.has(f.el));
       if (fresh) { S.runs++; run(); }
     }, 900);
@@ -1050,7 +1066,7 @@
     if (!auto) return;
     whenSettled(() => {
       run();
-      obs.observe(document.documentElement, { childList: true, subtree: true });
+      obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "class", "hidden", "disabled", "aria-hidden"] });
       // Greenhouse / Lever confirm on a new page (".../confirmation", ".../thanks")
       if (/confirm|thank|success|submitted/i.test(location.href)) setTimeout(() => watchApplied(15000), 3000);
     });

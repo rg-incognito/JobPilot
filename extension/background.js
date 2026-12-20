@@ -157,14 +157,45 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
 });
 
 async function post(path, body) {
-  const r = await fetch(SERVER + path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!r.ok) throw new Error(`${path} -> HTTP ${r.status}`);
-  return r.json();
+  const ac = new AbortController();
+  const to = setTimeout(() => ac.abort(), 10000);
+  try {
+    const r = await fetch(SERVER + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: ac.signal,
+    });
+    if (!r.ok) throw new Error(`${path} -> HTTP ${r.status}`);
+    return await r.json();
+  } finally { clearTimeout(to); }
 }
+
+// Proxy for content scripts: page-context fetches to 127.0.0.1 can be blocked by Chrome (mixed content /
+// Local Network Access), the service worker is not subject to that.
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (msg && msg.type === "srv") {
+    (async () => {
+      const ac = new AbortController();
+      const to = setTimeout(() => ac.abort(), 15000);
+      try {
+        const r = await fetch(SERVER + String(msg.path || ""), {
+          method: msg.method || "GET",
+          headers: msg.body !== undefined ? { "Content-Type": "application/json" } : undefined,
+          body: msg.body !== undefined ? JSON.stringify(msg.body) : undefined,
+          signal: ac.signal,
+        });
+        let data = null;
+        try { data = await r.json(); } catch {}
+        reply({ ok: r.ok, status: r.status, data });
+      } catch (e) {
+        reply({ ok: false, status: 0, error: String(e) });
+      } finally { clearTimeout(to); }
+    })();
+    return true;
+  }
+  return false;
+});
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   (async () => {

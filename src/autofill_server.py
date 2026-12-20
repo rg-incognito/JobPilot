@@ -29,24 +29,40 @@ _LOG_BUF: collections.deque = collections.deque(maxlen=300)
 _LOG_LOCK = threading.Lock()
 _LOG_SEQ  = 0
 
+_ANSI_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]')
+
+def _clean_log_text(v, limit=2000) -> str:
+    """Coerce any value to a safe str: strip ANSI/control chars (keep \\n, \\t), cap length."""
+    if v is None:
+        return ''
+    if not isinstance(v, str):
+        try:
+            v = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+        except Exception:
+            v = repr(v)
+    v = _ANSI_RE.sub('', v)
+    v = re.sub(r'[\x00-\x08\x0b\x0c\x0d\x0e-\x1f\x7f]', '', v)
+    return v[:limit]
+
 def _add_log(source: str, level: str, msg: str, extra: dict = None):
     """Append an entry to the in-memory log buffer (thread-safe)."""
     global _LOG_SEQ
     entry = {
         "ts":  time.strftime('%H:%M:%S'),
-        "source": source,   # 'server' or 'extension'
-        "level": level,
-        "msg": msg,
+        "source": _clean_log_text(source, 20) or 'server',   # 'server' or 'extension'
+        "level": (_clean_log_text(level, 10) or 'INFO').upper(),
+        "msg": _clean_log_text(msg, 2000),
     }
     if extra:
-        entry.update({k: v for k, v in extra.items() if v is not None})
+        entry.update({k: (v if isinstance(v, (int, float)) else _clean_log_text(v, 200))
+                      for k, v in extra.items() if v is not None and k not in entry and k != "seq"})
     with _LOG_LOCK:
         _LOG_SEQ += 1
         entry["seq"] = _LOG_SEQ
         _LOG_BUF.append(entry)
 
 ROOT = Path(__file__).resolve().parent.parent
-PORT = 8765
+PORT = int(os.environ.get('JOBFILL_PORT', '8765'))
 
 # Resolve claude CLI once at startup — prefer claude.exe over .CMD wrappers
 def _find_claude() -> str:
@@ -65,6 +81,17 @@ def _find_claude() -> str:
     ]:
         if p.exists():
             return str(p)
+    import glob
+    env_bin = os.environ.get("CLAUDE_BIN")
+    if env_bin and Path(env_bin).exists():
+        return env_bin
+    # nvm / volta / npm-global installs are not on PATH for desktop-launched servers
+    cands = sorted(glob.glob(str(Path.home() / ".nvm" / "versions" / "node" / "*" / "bin" / "claude")), reverse=True)
+    cands += [str(Path.home() / ".claude" / "local" / "claude"), str(Path.home() / ".volta" / "bin" / "claude"),
+              "/usr/local/bin/claude", "/usr/bin/claude", str(Path.home() / ".npm-global" / "bin" / "claude")]
+    for c in cands:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
     return "claude"  # will fail at call time with a clear FileNotFoundError
 
 CLAUDE_CMD = _find_claude()
@@ -108,6 +135,7 @@ def switch_profile(name: str) -> bool:
         return True
     except Exception:
         return False
+MAX_BODY = 5 * 1024 * 1024
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 
 COUNTRY_SALARY_KEY = {"United Kingdom": "UK/London", "UK": "UK/London"}
@@ -229,7 +257,14 @@ def build_context(urls, page_text=""):
 
 def save_report(body):
     job_id = body.get("job_id")
+    if job_id is not None and (not isinstance(job_id, str) or not JOB_ID_RX.match(job_id)):
+        job_id = None
     report = body.get("report") or {}
+    if not isinstance(report, dict):
+        raise ValueError("report must be an object")
+    for k in ("needs", "consent", "filled"):
+        if k in report and not isinstance(report[k], list):
+            raise ValueError(f"report.{k} must be a list")
     report["url"] = body.get("url")
     report["saved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     if job_id and (ROOT / "applications" / job_id).exists():
@@ -246,8 +281,9 @@ def save_report(body):
         except Exception:
             old = {}
     frames = old.get("frames", {}) if old.get("url_top") == body.get("url_top") else {}
-    frames[body.get("frame_url") or "top"] = report
+    frames[str(body.get("frame_url") or "top")] = report
     merged = {"job_id": job_id, "url_top": body.get("url_top"), "saved_at": report["saved_at"], "frames": frames}
+    frames = {k: v for k, v in frames.items() if isinstance(v, dict)}
     needs = [f for fr in frames.values() for f in fr.get("needs", [])]
     consent = [f for fr in frames.values() for f in fr.get("consent", [])]
     merged["summary"] = {"filled": sum(len(fr.get("filled", [])) for fr in frames.values()),
@@ -260,12 +296,15 @@ def _learned_path() -> Path:
     d = active_profile_dir()
     return d / "learned.json"
 
-JOB_ID_RX = re.compile(r"^[\w.-]{3,120}$")
+JOB_ID_RX = re.compile(r"^(?!\.)[\w.-]{3,120}$")
 LONG_ANSWER = 150          # longer free text is usually specific to one company / role
 
 
 def norm_q(s):
     return re.sub(r"\s+", " ", str(s or "").replace("*", "")).strip().lower()
+
+
+_LEARN_LOCK = threading.RLock()
 
 
 def load_learned():
@@ -329,7 +368,12 @@ def learned_rules():
 
 
 def save_learned(body):
-    job_id = body.get("job_id") or ""
+    with _LEARN_LOCK:
+        return _save_learned(body)
+
+
+def _save_learned(body):
+    job_id = str(body.get("job_id") or "")
     app_dir = ROOT / "applications" / job_id if JOB_ID_RX.match(job_id) else None
     if app_dir and not app_dir.is_dir():
         app_dir = None
@@ -346,7 +390,12 @@ def save_learned(body):
     ovs = data.setdefault("overrides", {})
     base_rules = {r.get("id"): r for r in json.loads((active_profile_dir() / "answers.json").read_text(encoding="utf-8"))["rules"]}
     job_answers, saved = {}, {"global": 0, "job": 0, "rule": 0}
-    for it in (body.get("items") or [])[:60]:
+    items = body.get("items") or []
+    if not isinstance(items, list):
+        raise ValueError("items must be a list")
+    for it in items[:60]:
+        if not isinstance(it, dict):
+            continue
         label = re.sub(r"\s+", " ", str(it.get("label", ""))).strip()[:300]
         value = str(it.get("value", "")).strip()[:4000]
         if len(label) < 3 or not value:
@@ -374,7 +423,7 @@ def save_learned(body):
                   "from": host, "job_id": job_id or None}
         saved["global"] += 1
     if saved["global"] or saved["rule"]:
-        _learned_path().write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+        _atomic_write(_learned_path(), json.dumps(data, indent=1, ensure_ascii=False))
     if job_answers:
         f = app_dir / "answers.json"
         cur = {}
@@ -429,7 +478,7 @@ def _qa_cache_path() -> Path:
     return active_profile_dir() / "qa_cache.json"
 
 def _normalize_q(q: str) -> str:
-    return re.sub(r'[^a-z0-9 ]+', ' ', q.lower()).strip()[:150]
+    return re.sub(r'[^\w ]+|_', ' ', q.lower()).strip()[:150]   # \w keeps non-Latin text distinct (was a-z0-9: all Hindi/Japanese questions collided on key '')
 
 def _load_qa_cache() -> dict:
     p = _qa_cache_path()
@@ -440,8 +489,13 @@ def _load_qa_cache() -> dict:
     except Exception:
         return {}
 
+def _atomic_write(path: Path, text: str):
+    tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
 def _save_qa_cache(cache: dict):
-    _qa_cache_path().write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write(_qa_cache_path(), json.dumps(cache, indent=2, ensure_ascii=False))
 
 def _is_flagged(answer: str) -> bool:
     low = answer.lower()
@@ -450,6 +504,106 @@ def _is_flagged(answer: str) -> bool:
         "unable to", "not available", "insufficient", "i have no",
         "not in the", "nothing in", "no information",
     ])
+
+
+_CB_LOCK = threading.RLock()            # guards chatbot_needs / chatbot_answers / qa_cache read-modify-write
+_CLAUDE_SEM = threading.Semaphore(3)    # cap concurrent `claude -p` processes
+_FLAG = "FLAG"                          # sentinel stored as the answer when Claude cannot / did not answer
+_CLAUDE_CWD = None
+
+def _claude_cwd() -> str:
+    """Neutral cwd outside the project (so CLAUDE.md is not loaded). TEMP is Windows-only; use tempfile."""
+    import tempfile
+    return tempfile.gettempdir()
+
+def _run_claude(prompt: str, timeout: int):
+    """Run `claude -p`. Returns (stdout, "") on success or (None, error_text). Kills the whole process group on timeout."""
+    import signal
+    global CLAUDE_CMD
+    if CLAUDE_CMD == "claude":
+        CLAUDE_CMD = _find_claude()          # PATH may have changed since startup
+    with _CLAUDE_SEM:
+        try:
+            kw = {"start_new_session": True} if os.name == "posix" else {}
+            p = subprocess.Popen([CLAUDE_CMD, "-p", prompt, "--model", "claude-haiku-5-5", "--allowedTools", ""],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, encoding="utf-8", errors="replace", cwd=_claude_cwd(), **kw)
+        except FileNotFoundError:
+            return None, f"claude not found at: {CLAUDE_CMD}"
+        except Exception as e:
+            return None, f"spawn error: {e}"
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name == "posix": os.killpg(p.pid, signal.SIGKILL)
+                else: p.kill()
+            except Exception:
+                pass
+            try: p.communicate(timeout=5)
+            except Exception: pass
+            return None, f"timeout after {timeout}s"
+    out = (out or "").strip()
+    if p.returncode != 0:
+        # on failure the CLI prints errors ("Invalid API key", "credit balance too low") to stdout: never use as an answer
+        return None, f"exit {p.returncode}: {(err or out).strip()[:160]}"
+    if not out:
+        return None, f"empty reply: {(err or '').strip()[:120]}"
+    return out, ""
+
+def _opt_norm(t: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s+#/.-]", " ", str(t).lower())).strip().rstrip(".").strip()
+
+def _match_option(ans: str, options: list):
+    """Map a free-form model reply onto one of the exact option strings, or None."""
+    la = _opt_norm(ans)
+    if not la:
+        return None
+    on = [(o, _opt_norm(o)) for o in options]
+    for o, n in on:
+        if n == la: return o
+    for o, n in sorted(on, key=lambda x: -len(x[1])):          # "Yes, I agree" -> option "Yes"
+        if n and (la.startswith(n + " ")): return o
+    cands = [o for o, n in on if n and n.startswith(la + " ")]  # "yes" -> sole option "Yes, I am"
+    if len(cands) == 1: return cands[0]
+    cands = [o for o, n in on if n and re.search(r"(^| )" + re.escape(n) + r"( |$)", la)]
+    if len(cands) == 1: return cands[0]
+    return None
+
+def _clean_answer(ans: str, options: list, qtype: str) -> str:
+    """Strip markdown fences / quotes / 'Answer:' labels; map option answers to exact option text; FLAG if impossible."""
+    a = (ans or "").strip()
+    a = re.sub(r"^```[A-Za-z]*\s*\n?", "", a)
+    a = re.sub(r"\n?```\s*$", "", a).strip()
+    a = re.sub(r"^\s*(final answer|answer|reply|response)\s*[:\-]\s*", "", a, flags=re.I)
+    a = re.sub(r"^\*\*(.+?)\*\*$", r"\1", a, flags=re.S).strip()
+    if len(a) >= 2 and a[0] == a[-1] and a[0] in "\"'`":
+        a = a[1:-1].strip()
+    if not a or a.strip().strip(".!").upper() == _FLAG:
+        return _FLAG
+    if options:
+        if qtype == "multi_chips":
+            picks = []
+            for part in re.split(r"\s*\|\s*|\n", a):
+                m = _match_option(part, options)
+                if m and m not in picks: picks.append(m)
+            return " | ".join(picks) if picks else _FLAG
+        m = _match_option(a.split("\n")[0] if _match_option(a.split("\n")[0], options) else a, options)
+        return m if m else _FLAG
+    return a
+
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+    except Exception:
+        return default
+
+def _store_chatbot_answer(qid: str, answer: str):
+    with _CB_LOCK:
+        data = _read_json(CHATBOT_ANSWERS, {})
+        if not isinstance(data, dict): data = {}
+        data[qid] = answer
+        _atomic_write(CHATBOT_ANSWERS, json.dumps(data, indent=1, ensure_ascii=False))
 
 
 def _claude_answer_question(qid: str, question: str, options: list, job_id: str, qtype: str = "chips"):
@@ -578,54 +732,42 @@ def _claude_answer_question(qid: str, question: str, options: list, job_id: str,
     if options:
         print(f"\033[36m[claude]   opts: {' | '.join(options[:6])}\033[0m", flush=True)
     t0 = time.time()
-    try:
-        result = subprocess.run(
-            [CLAUDE_CMD, "-p", prompt, "--model", "claude-haiku-5-5", "--allowedTools", ""],
-            capture_output=True, text=True, timeout=45, encoding="utf-8",
-            stdin=subprocess.DEVNULL,
-            cwd=str(Path(os.environ.get("TEMP", os.environ.get("TMP", str(Path.home()))))),  # outside project so CLAUDE.md not loaded
-        )
-        elapsed = round(time.time() - t0, 1)
-        answer = (result.stdout or "").strip()
-        if not answer:
-            err = (result.stderr or "").strip()[:120]
-            print(f"\033[31m[claude] ✗ [{qid[:8]}] empty reply in {elapsed}s — stderr: {err}\033[0m", flush=True)
-            return
-        data = {}
-        if CHATBOT_ANSWERS.exists():
-            try: data = json.loads(CHATBOT_ANSWERS.read_text(encoding="utf-8"))
-            except Exception: data = {}
-        data[qid] = answer
-        CHATBOT_ANSWERS.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+    answer, err = None, ""
+    for attempt in (1, 2):
+        answer, err = _run_claude(prompt, 45)
+        if answer or err.startswith(("timeout", "claude not found")) or time.time() - t0 > 15:
+            break
+        time.sleep(1)   # transient empty reply / non-zero exit: retry once
+    elapsed = round(time.time() - t0, 1)
+    if not answer:
+        print(f"\033[31m[claude] ✗ [{qid[:8]}] {err} ({elapsed}s)\033[0m", flush=True)
+        _add_log('server', 'ERR', f"Claude [{qid[:8]}] failed: {err[:100]}")
+        _store_chatbot_answer(qid, _FLAG)   # fail fast: extension falls back to manual instead of waiting 50s
+        return
+    answer = _clean_answer(answer, options, qtype)
+    flagged = answer == _FLAG or _is_flagged(answer)
+    _store_chatbot_answer(qid, answer)
+    if not flagged and _normalize_q(question):
         # Save to per-profile QA cache so the same question is never sent to Claude again
         try:
-            nk = _normalize_q(question)
-            cache = _load_qa_cache()
-            cache[nk] = {
-                "question": question,
-                "answer": answer,
-                "options": options,
-                "ts": int(time.time()),
-                "source": "claude",
-                "flagged": _is_flagged(answer),
-            }
-            _save_qa_cache(cache)
+            with _CB_LOCK:
+                cache = _load_qa_cache()
+                cache[_normalize_q(question)] = {
+                    "question": question, "answer": answer, "options": options,
+                    "ts": int(time.time()), "source": "claude", "flagged": False,
+                }
+                _save_qa_cache(cache)
         except Exception as ce:
             print(f"\033[33m[cache] write error: {ce}\033[0m", flush=True)
-        flag_warn = " ⚠ flagged" if _is_flagged(answer) else ""
-        print(f"\033[32m[claude] ✓ [{qid[:8]}] {elapsed}s → \"{answer[:70]}\"{flag_warn}\033[0m", flush=True)
-        _add_log('server', 'OK' if not _is_flagged(answer) else 'WAIT',
-                 f"Claude [{qid[:8]}] {elapsed}s → \"{answer[:60]}\"{flag_warn}")
-    except subprocess.TimeoutExpired:
-        print(f"\033[31m[claude] ✗ [{qid[:8]}] TIMEOUT after 45s — claude took too long\033[0m", flush=True)
-    except FileNotFoundError:
-        print(f"\033[31m[claude] ✗ claude not found at: {CLAUDE_CMD}\033[0m", flush=True)
-        print(f"\033[31m[claude]   Make sure Claude CLI is installed and in PATH\033[0m", flush=True)
-    except Exception as e:
-        print(f"\033[31m[claude] ✗ [{qid[:8]}] error: {e}\033[0m", flush=True)
+    flag_warn = " ⚠ flagged" if flagged else ""
+    print(f"\033[32m[claude] ✓ [{qid[:8]}] {elapsed}s → \"{answer[:70]}\"{flag_warn}\033[0m", flush=True)
+    _add_log('server', 'OK' if not flagged else 'WAIT',
+             f"Claude [{qid[:8]}] {elapsed}s → \"{answer[:60]}\"{flag_warn}")
 
 
 def save_chatbot_question(body):
+    if not str(body.get("question", "")).strip():
+        raise ValueError("question required")
     qid = _uuid.uuid4().hex
     q = {
         "id": qid,
@@ -635,28 +777,27 @@ def save_chatbot_question(body):
         "job_id": str(body.get("job_id", "")),
         "ts": int(time.time()),
     }
-    items = []
-    if CHATBOT_NEEDS.exists():
-        try: items = json.loads(CHATBOT_NEEDS.read_text(encoding="utf-8"))
-        except Exception: items = []
-    items.append(q)
-    CHATBOT_NEEDS.write_text(json.dumps(items, indent=1, ensure_ascii=False), encoding="utf-8")
+    with _CB_LOCK:
+        items = _read_json(CHATBOT_NEEDS, [])
+        if not isinstance(items, list): items = []
+        items.append(q)
+        _atomic_write(CHATBOT_NEEDS, json.dumps(items[-200:], indent=1, ensure_ascii=False))
     kind = "chips" if q["options"] else "text"
-    # Check QA cache first — skip Claude if we already know the answer
+    # Check QA cache first — skip Claude if we already know the answer (and it still fits the options offered now)
     nk = _normalize_q(q["question"])
-    cache = _load_qa_cache()
-    if nk in cache:
-        cached_ans = cache[nk]["answer"]
-        data = {}
-        if CHATBOT_ANSWERS.exists():
-            try: data = json.loads(CHATBOT_ANSWERS.read_text(encoding="utf-8"))
-            except Exception: data = {}
-        data[qid] = cached_ans
-        CHATBOT_ANSWERS.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
-        print(f"\033[32m[cache] ✓ [{qid[:8]}] | {q['question'][:60]} → \"{cached_ans[:50]}\"\033[0m", flush=True)
-        _add_log('server', 'OK', f"Cache hit → \"{cached_ans[:55]}\"",
-                 {"question": q['question'][:80]})
-        return qid
+    with _CB_LOCK:
+        entry = _load_qa_cache().get(nk)
+    if entry and entry.get("answer"):
+        cached_ans = entry["answer"]
+        if q["options"]:
+            cached_ans = _clean_answer(cached_ans, q["options"], q["type"])   # exact option text, or FLAG
+            if cached_ans == _FLAG:
+                entry = None                                                  # stale for this option list: ask again
+        if entry:
+            _store_chatbot_answer(qid, _FLAG if entry.get("flagged") else cached_ans)
+            print(f"\033[32m[cache] ✓ [{qid[:8]}] | {q['question'][:60]} → \"{cached_ans[:50]}\"\033[0m", flush=True)
+            _add_log('server', 'OK', f"Cache hit → \"{cached_ans[:55]}\"", {"question": q['question'][:80]})
+            return qid
     print(f"\033[90m[chatbot] [{qid[:8]}] type={kind} | {q['question'][:70]}\033[0m", flush=True)
     _add_log('server', 'WAIT', f"→ Claude [{qid[:8]}] | {q['question'][:70]}")
     # Answer asynchronously via Claude CLI
@@ -668,30 +809,29 @@ def save_chatbot_question(body):
 
 
 def get_chatbot_answer(qid):
-    if not CHATBOT_ANSWERS.exists():
-        return None
-    try: data = json.loads(CHATBOT_ANSWERS.read_text(encoding="utf-8"))
-    except Exception: return None
-    answer = data.get(qid)
-    if answer is None:
-        return None
-    del data[qid]
-    CHATBOT_ANSWERS.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
-    if CHATBOT_NEEDS.exists():
-        try:
-            items = json.loads(CHATBOT_NEEDS.read_text(encoding="utf-8"))
-            CHATBOT_NEEDS.write_text(json.dumps([i for i in items if i.get("id") != qid], indent=1, ensure_ascii=False), encoding="utf-8")
-        except Exception: pass
+    """Returns None while pending, else {"answer": str, "flagged": bool} (and removes it)."""
+    with _CB_LOCK:
+        data = _read_json(CHATBOT_ANSWERS, {})
+        if not isinstance(data, dict) or qid not in data:
+            return None
+        answer = data.pop(qid)
+        _atomic_write(CHATBOT_ANSWERS, json.dumps(data, indent=1, ensure_ascii=False))
+        items = _read_json(CHATBOT_NEEDS, [])
+        if isinstance(items, list):
+            _atomic_write(CHATBOT_NEEDS, json.dumps([i for i in items if i.get("id") != qid], indent=1, ensure_ascii=False))
+    flagged = str(answer).strip() == _FLAG or _is_flagged(str(answer))
     print(f"\033[32m[chatbot] delivered [{qid[:8]}] → \"{str(answer)[:60]}\"\033[0m", flush=True)
-    return answer
+    return {"answer": "" if flagged else answer, "flagged": flagged}
 
 
 def hunt_log(body):
-    level = body.get('level', 'INFO')
-    msg   = body.get('msg', '')
+    if not isinstance(body, dict):
+        body = {'msg': body}
+    level = _clean_log_text(body.get('level'), 10).upper() or 'INFO'
+    msg   = _clean_log_text(body.get('msg'), 5000)
     idx   = body.get('job_idx')
     total = body.get('job_total')
-    title = body.get('job_title', '')
+    title = _clean_log_text(body.get('job_title'), 200)
     ts    = time.strftime('%H:%M:%S')
     color = _ANSI.get(level, _ANSI['INFO'])
     prefix = f'[Hunt {idx}/{total}]' if (idx is not None and total) else '[Hunt]'
@@ -700,9 +840,9 @@ def hunt_log(body):
     display_msg = msg[:300] + '…' if len(msg) > 300 else msg
     print(f'{color}{ts} {prefix}{tpart} {display_msg}{_RESET}', flush=True)
     # Also add to the in-memory log buffer so the /logs page can show extension events
-    _add_log('extension', level, f"{prefix}{tpart} {msg[:200]}",
+    _add_log('extension', level, f"{prefix}{tpart} {msg[:1500]}",
              {"job_idx": idx, "job_total": total, "job_title": title})
-    if body.get('html'):
+    if body.get('html') and isinstance(body['html'], str):
         log_dir = ROOT / 'data' / 'logs'
         log_dir.mkdir(parents=True, exist_ok=True)
         fname = log_dir / f'chatbot_debug_{time.strftime("%H%M%S")}.html'
@@ -734,21 +874,21 @@ h1{font:600 15px system-ui,sans-serif;color:#f1f5f9;margin-bottom:4px}
 #log{height:calc(100vh - 110px);overflow-y:auto;border:1px solid #1e293b;border-radius:6px;padding:6px}
 .row{padding:2px 4px;border-radius:3px;display:flex;gap:8px;align-items:baseline}
 .row:hover{background:#111f35}
-.ts{color:#334155;white-space:nowrap;min-width:60px}
+.ts{color:#8b9bb0;white-space:nowrap;min-width:60px}
 .src{font:10px system-ui;border-radius:3px;padding:1px 5px;white-space:nowrap;min-width:68px;text-align:center}
 .src-server{background:#1e3a5f;color:#93c5fd}
 .src-extension{background:#164e63;color:#67e8f9}
-.msg{word-break:break-word;flex:1}
+.msg{word-break:break-word;overflow-wrap:anywhere;white-space:pre-wrap;flex:1;min-width:0}
 .OK{color:#22c55e}.WAIT{color:#fb923c}.ERR{color:#f87171}.Q{color:#38bdf8}
-.INFO{color:#64748b}.SKIP{color:#a78bfa}
-.empty{color:#334155;text-align:center;padding:40px;font:13px system-ui}
+.INFO{color:#94a3b8}.SKIP{color:#a78bfa}
+.empty{color:#8b9bb0;text-align:center;padding:40px;font:13px system-ui}
 </style>
 </head>
 <body>
 <h1>Live Logs</h1>
 <div class="sub">
   Server + Extension &middot; auto-refreshes every 2s &nbsp;&middot;&nbsp;
-  <a href="/logs">clear view</a> &nbsp;&middot;&nbsp;
+  <a href="#" onclick="rows=[];render();return false">clear view</a> &nbsp;&middot;&nbsp;
   <a href="/review">Q&amp;A cache</a>
 </div>
 <div class="toolbar">
@@ -760,42 +900,47 @@ h1{font:600 15px system-ui,sans-serif;color:#f1f5f9;margin-bottom:4px}
 </div>
 <div id="log"><div class="empty" id="empty">Waiting for logs…</div></div>
 <script>
-let rows = [], seq = 0, paused = false, srcFilter = 'all';
+const EMPTY_EL = document.getElementById('empty');
+let rows = [], seq = 0, paused = false, srcFilter = 'all', busy = false;
 const LEVEL_COLOR = {OK:'OK',WAIT:'WAIT',ERR:'ERR',Q:'Q',INFO:'INFO',SKIP:'SKIP'};
 async function poll() {
-  if (paused) return;
+  if (paused || busy) return;
+  busy = true;
   try {
-    const r = await fetch('/log_stream?since=' + seq);
+    const r = await fetch('/log_stream?since=' + seq, {cache: 'no-store'});
     if (!r.ok) return;
     const { entries, seq: newSeq } = await r.json();
+    if (typeof newSeq === 'number' && newSeq < seq) {   // server restarted: seq counter reset
+      rows = []; seq = 0; render();
+      return;                                          // next poll re-fetches from 0
+    }
     if (entries && entries.length) {
       rows.push(...entries);
       if (rows.length > 500) rows = rows.slice(-500);
-      seq = newSeq;
       render();
     }
-  } catch {}
+    if (typeof newSeq === 'number') seq = newSeq;
+  } catch {} finally { busy = false; }
 }
 function render() {
   const q = (document.getElementById('search').value || '').toLowerCase();
   const filtered = rows.filter(e =>
     (srcFilter === 'all' || e.source === srcFilter) &&
-    (!q || e.msg.toLowerCase().includes(q) || (e.question||'').toLowerCase().includes(q))
+    (!q || String(e.msg||'').toLowerCase().includes(q) || String(e.question||'').toLowerCase().includes(q))
   );
   const log = document.getElementById('log');
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-  const empty = document.getElementById('empty');
-  if (!filtered.length) { empty.style.display = ''; log.innerHTML = ''; log.appendChild(empty); return; }
-  empty.style.display = 'none';
+  const prevTop = log.scrollTop;
+  if (!filtered.length) { log.innerHTML = ''; log.appendChild(EMPTY_EL); return; }  // EMPTY_EL kept: innerHTML below destroys it from the DOM
   log.innerHTML = filtered.map(e => {
-    const lvl = LEVEL_COLOR[e.level] || 'INFO';
+    const lvl = LEVEL_COLOR[String(e.level||'').toUpperCase()] || 'INFO';
     return '<div class="row">'
       + '<span class="ts">' + esc(e.ts) + '</span>'
-      + '<span class="src src-' + esc(e.source) + '">' + esc(e.source) + '</span>'
+      + '<span class="src src-' + esc(String(e.source).replace(/[^a-z]/g,''))  + '">' + esc(e.source) + '</span>'
       + '<span class="msg ' + lvl + '">' + esc(e.msg) + (e.question ? ' <span style="color:#475569">← ' + esc(e.question.slice(0,60)) + '</span>' : '') + '</span>'
       + '</div>';
   }).join('');
-  if (atBottom) log.scrollTop = log.scrollHeight;
+  log.scrollTop = atBottom ? log.scrollHeight : prevTop;
 }
 function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function setFilter(src, btn) {
@@ -986,11 +1131,21 @@ load();
 </html>"""
 
 
+class _Srv(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+
+
 class H(BaseHTTPRequestHandler):
     def _guard(self):
         origin = self.headers.get("Origin", "")
         if self.headers.get("Host", "") not in ALLOWED_HOSTS:          # DNS-rebinding guard
             return False
+        if self.path.startswith(("/resume_b64", "/qa_list", "/switch_profile")):
+            # personal data / state change: no foreign web-page origins
+            if origin and not origin.startswith(("chrome-extension://", "http://127.0.0.1", "http://localhost")):
+                return False
+            return True
         if self.path.startswith("/hunt_log") or self.path.startswith("/save_debug") \
                 or self.path.startswith("/chatbot_question") or self.path.startswith("/chatbot_answer") \
                 or self.path.startswith("/profiles") or self.path.startswith("/active_profile") \
@@ -1035,6 +1190,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
             self.end_headers()
         else:
             self.send_response(405); self.end_headers()
@@ -1052,7 +1208,7 @@ class H(BaseHTTPRequestHandler):
                     [CLAUDE_CMD, "-p", "Reply with exactly: OK", "--model", "claude-haiku-5-5", "--allowedTools", ""],
                     capture_output=True, text=True, timeout=30, encoding="utf-8",
                     stdin=subprocess.DEVNULL,
-                    cwd=str(Path(os.environ.get("TEMP", os.environ.get("TMP", str(Path.home()))))),
+                    cwd=_claude_cwd(),
                 )
                 elapsed = round(_t.time() - t0, 1)
                 answer = (r.stdout or "").strip()
@@ -1070,8 +1226,8 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith("/chatbot_answer"):
             from urllib.parse import parse_qs, urlparse as _up
             qid = parse_qs(_up(self.path).query).get("id", [""])[0]
-            answer = get_chatbot_answer(qid) if qid else None
-            return self._send(200, {"answer": answer}, cors=True)
+            res = get_chatbot_answer(qid) if qid else None
+            return self._send(200, ({"answer": res["answer"], "flagged": res["flagged"]} if res else {"answer": None}), cors=True)
         if self.path.startswith("/profiles"):
             profiles, active = list_profiles()
             return self._send(200, {"profiles": profiles, "active": active})
@@ -1087,12 +1243,15 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"active": active})
         if self.path.startswith("/log_stream"):
             from urllib.parse import parse_qs, urlparse as _up
-            since = int(parse_qs(_up(self.path).query).get("since", ["0"])[0])
+            try:
+                since = int(parse_qs(_up(self.path).query).get("since", ["0"])[0])
+            except ValueError:
+                since = 0
             with _LOG_LOCK:
                 buf = list(_LOG_BUF)
             entries = [e for e in buf if e.get("seq", 0) > since]
             seq_max = buf[-1].get("seq", 0) if buf else 0
-            return self._send(200, {"entries": entries, "seq": seq_max}, cors=True)
+            return self._send(200, {"entries": entries, "seq": seq_max}, cors=True)  # page resets if seq_max < since (server restart)
         if self.path.startswith("/logs"):
             return self._send_html(_LOGS_PAGE_HTML)
         if self.path.startswith("/resume_b64"):
@@ -1133,17 +1292,40 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._guard():
             return self._send(403, {"error": "forbidden"})
-        n = int(self.headers.get("Content-Length") or 0)
         try:
-            body = json.loads(self.rfile.read(n) or b"{}")
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._send(400, {"error": "bad content-length"})
+        if n < 0 or n > MAX_BODY:
+            return self._send(400, {"error": "body too large"})
+        try:
+            self.connection.settimeout(10)
+            raw = self.rfile.read(n) if n else b""
+            if len(raw) < n:
+                return self._send(400, {"error": "short body"})
+            body = json.loads(raw or b"{}")
         except Exception:
             return self._send(400, {"error": "bad json"})
+        if not isinstance(body, dict):
+            return self._send(400, {"error": "json object expected"})
+        if self.path.startswith("/switch_profile") and "json" not in (self.headers.get("Content-Type") or "").lower():
+            return self._send(400, {"error": "application/json required"})
         try:
             if self.path.startswith("/context"):
-                return self._send(200, build_context(body.get("urls", []), body.get("page_text", "")))
+                urls = body.get("urls", [])
+                pt = body.get("page_text", "")
+                if urls is None:
+                    urls = []
+                if not isinstance(urls, list) or not all(isinstance(u, str) for u in urls) or not isinstance(pt, (str, type(None))):
+                    return self._send(400, {"error": "urls must be list of strings, page_text a string"})
+                return self._send(200, build_context(urls, pt or ""))
             if self.path.startswith("/report"):
+                if not isinstance(body.get("report") or {}, dict):
+                    return self._send(400, {"error": "report must be an object"})
                 return self._send(200, {"saved": save_report(body)})
             if self.path.startswith("/learn"):
+                if not isinstance(body.get("items") or [], list):
+                    return self._send(400, {"error": "items must be a list"})
                 return self._send(200, {"learned": save_learned(body)})
             if self.path.startswith("/applied"):
                 return self._send(200, {"applied": mark_applied(body)})
@@ -1191,6 +1373,8 @@ class H(BaseHTTPRequestHandler):
                 _save_qa_cache(cache)
                 print(f"\033[33m[qa] deleted [{key[:40]}]\033[0m", flush=True)
                 return self._send(200, {"ok": True, "removed": removed}, cors=True)
+        except ValueError as e:
+            return self._send(400, {"error": str(e)})
         except Exception as e:  # keep the server alive, report the error to the extension
             return self._send(500, {"error": repr(e)})
         self._send(404, {"error": "not found"})
@@ -1213,7 +1397,7 @@ if __name__ == "__main__":
     print("  Colors:  \033[36mcyan\033[0m = question in  |  \033[32mgreen\033[0m = answer out  |  \033[31mred\033[0m = error")
     print("=" * 55)
     try:
-        srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+        srv = _Srv(("127.0.0.1", PORT), H)
     except OSError as e:
         print(f"\n\033[31m[ERROR] Cannot bind to port {PORT}: {e}\033[0m")
         print(f"\033[31m        Another server is already running. Kill it first:\033[0m")
