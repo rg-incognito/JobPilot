@@ -180,17 +180,17 @@ $("stophunt").addEventListener("click", () => inTab("stop_hunt"));
 
 // ── Scheduled hunt UI ─────────────────────────────────────────────────
 chrome.storage.local.get("huntSchedule", ({ huntSchedule }) => {
-  const hs = huntSchedule || { enabled: false, intervalHrs: 4 };
+  const hs = huntSchedule || { enabled: false, intervalMins: 240 };
   $("hunt-sched").checked = !!hs.enabled;
   const sel = $("hunt-sched-hrs");
-  sel.value = String(hs.intervalHrs || 4);
-  if (!sel.value) sel.value = "4"; // fallback if stored value not in options
+  sel.value = String(hs.intervalMins || (hs.intervalHrs ? hs.intervalHrs * 60 : 240));
+  if (!sel.value) sel.value = "240"; // fallback if stored value not in options
 });
 
 function _saveHuntSchedule() {
   const enabled = $("hunt-sched").checked;
-  const intervalHrs = parseInt($("hunt-sched-hrs").value, 10) || 4;
-  chrome.storage.local.set({ huntSchedule: { enabled, intervalHrs } }, () => {
+  const intervalMins = parseInt($("hunt-sched-hrs").value, 10) || 240;
+  chrome.storage.local.set({ huntSchedule: { enabled, intervalMins } }, () => {
     chrome.runtime.sendMessage({ type: "hunt_schedule_update" }).catch(() => {});
     const s = $("hunt-sched-saved");
     s.classList.add("show");

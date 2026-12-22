@@ -4,10 +4,17 @@
   "version": "1.0.0",
   "description": "Autofills and auto-submits Naukri applications from the active JobPilot profile. Hunt mode applies to jobs automatically.",
   "permissions": ["storage", "activeTab", "scripting", "alarms", "tabs"],
-  "host_permissions": ["http://127.0.0.1:8765/*", "*://naukri.com/*", "*://*.naukri.com/*"],
+  "host_permissions": ["http://127.0.0.1:8765/*", "*://naukri.com/*", "*://*.naukri.com/*", "*://*/*"],
   "background": {"service_worker": "background.js"},
   "action": {"default_popup": "popup.html", "default_title": "JobFill"},
   "content_scripts": [
+    {
+      "matches": ["*://*.naukri.com/*"],
+      "js": ["naukri_main.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
     {
       "matches": [
         "*://*.greenhouse.io/*",

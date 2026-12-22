@@ -102,7 +102,14 @@
     // ── Tech-specific experience: question mentions a stack AND asks for years ──
     const TECH_RX = /(java(?!script)|spring\b|spring\s*boot|python|javascript|js\b|node\.?js|sql|postgres|react\b|angular|typescript|aws|azure|kubernetes|docker|go\b(?!lang)|golang|\bapi\b|rest(ful)?\b|graphql|kafka|redis|mongodb|nosql|cloud\b|microservice|\.net\b|c\+\+|c#\b|php\b|ruby\b|scala\b|flutter|kotlin\b|swift\b)/i;
     // Build dynamic pickRxs that match a range containing yr (e.g., yr=3 → "2-4 years")
-    const expPickRxs = (y) => [
+    const expPickRxs = (y) => {
+      // yr can be fractional (3.3): pick the band that contains it ("3-4 years", "2 to 5 yrs", "3+", "more than 3")
+      const f = Math.floor(y), c = Math.ceil(y) === y ? y + 1 : Math.ceil(y);
+      const lo = Array.from({ length: f + 1 }, (_, i) => i).join('|');
+      const hi = Array.from({ length: Math.max(1, 16 - c) }, (_, i) => c + i).join('|');
+      return [
+      new RegExp('\\b(?:' + lo + ')\\s*(?:-|–|—|to)\\s*(?:' + hi + ')\\b', 'i'),
+      new RegExp('(?:more\\s+than|above|over|>)\\s*' + f + '\\b|\\b' + f + '\\s*\\+', 'i'),
       new RegExp('^\\s*' + y + '\\s*(years?|yrs?)?\\s*$', 'i'),
       new RegExp((y - 1) + '[\\s\\-–−to]+' + y + '\\b', 'i'),       // 2-3, 2 to 3
       new RegExp(y + '[\\s\\-–−to]+' + (y + 2) + '\\b', 'i'),        // 3-5
@@ -110,7 +117,8 @@
       new RegExp((y - 2) + '[\\s\\-–−to]+' + y + '\\b', 'i'),        // 1-3
       new RegExp(y + '\\+', 'i'),                                     // 3+
       /2\+/i,
-    ];
+      ];
+    };
     // Optional per-profile allowlist (profile.tech_exp_rx): only claim `yr` years for stacks the profile really has;
     // anything else goes to Claude (which sees the real profile) or manual input instead of a blanket number.
     let techOk = TECH_RX.test(t);
@@ -1211,6 +1219,10 @@
   // Data (Dakshata): data analyst/engineer are targets — only skip QA/DevOps/etc.
   const HUNT_SKIP_RX_SWE  = /\bqa\b|quality assurance|\bqe\b|\btest(er|ing)\b|\bsdet\b|automation (engineer|tester)|devops|site reliability|data engineer|data analyst|frontend[- ]only|\bstaff\s+engineer\b|\bprincipal\b|\bdirector\b|\bvp\b|\bhead of\b/i;
   const HUNT_SKIP_RX_DATA = /\bqa\b|quality assurance|\bqe\b|\btest(er|ing)\b|\bsdet\b|automation (engineer|tester)|devops|site reliability|frontend[- ]only|\bstaff\s+engineer\b|\bprincipal\b|\bdirector\b|\bvp\b|\bhead of\b/i;
+  // Data profile (Dakshata) is allow-listed on the job-URL slug (title + company + city): ICM/Varicent/compensation roles
+  // or Python/SQL-style data roles only. Also drops walk-ins, process/research associate roles and male-only postings.
+  const HUNT_ALLOW_RX_DATA = /varicent|\bicm\b|\bspm\b|incentive|sales[- ](performance|compensation)|compensation|\breward|data[- ](analyst|engineer|developer|analytics|scientist|associate)|analytics|business[- ]intelligence|\bbi[- ](developer|analyst|engineer)|\betl\b|\bsql\b|python|databricks|reporting[- ]analyst/i;
+  const HUNT_SKIP_EXTRA_DATA = /walk[- ]?in|process[- ]associate|research[- ]associate|\bmale[- ]candidates?\b|\bmen[- ]only\b/i;
   const HUNT_SEARCH_URLS_DATA = [
     'https://www.naukri.com/varicent-compensation-analyst-sales-compensation-icm-jobs?k=varicent%2C%20compensation%20analyst%2C%20sales%20compensation%2C%20icm',
     'https://www.naukri.com/jobs?keyword=varicent&experience=0,5&jobAge=7',
@@ -1223,6 +1235,8 @@
   function getHuntConfig(profileName) {
     const isData = /dakshata/i.test(profileName || '');
     return { skipRx: isData ? HUNT_SKIP_RX_DATA : HUNT_SKIP_RX_SWE,
+             allowRx: isData ? HUNT_ALLOW_RX_DATA : null,
+             skipExtraRx: isData ? HUNT_SKIP_EXTRA_DATA : null,
              searchUrls: isData ? HUNT_SEARCH_URLS_DATA : HUNT_SEARCH_URLS };
   }
   const HUNT_MAX_JOBS = 15;
@@ -1230,6 +1244,7 @@
 
   // Fire-and-forget log to terminal + in-page panel console
   function huntLog(level, msg, extra = {}) {
+    try { store.set({ nfHuntBeat: Date.now() }); } catch {}   // heartbeat for the background watchdog
     srvFetch('http://127.0.0.1:8765/hunt_log', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1274,7 +1289,7 @@
     const applied      = h.applied || [];
     const existing     = h.queue  || [];
     const searchUrlIdx = h.searchUrlIdx ?? 0;
-    const { skipRx, searchUrls } = getHuntConfig(h.profileName);
+    const { skipRx, allowRx, skipExtraRx, searchUrls } = getHuntConfig(h.profileName);
     const searchName   = searchUrls[searchUrlIdx]?.match(/naukri\.com\/([^?]+)/)?.[1] || `search-${searchUrlIdx + 1}`;
 
     // Collect all job links on this page
@@ -1288,6 +1303,8 @@
     for (const url of rawLinks) {
       const t = titleFromUrl(url);
       if (skipRx.test(t)) { skipLog.push(`role(${t.slice(0, 30)})`); continue; }
+      if (skipExtraRx && skipExtraRx.test(t)) { skipLog.push(`unfit(${t.slice(0, 30)})`); continue; }
+      if (allowRx && !allowRx.test(t)) { skipLog.push(`offtopic(${t.slice(0, 30)})`); continue; }
       kept.push(url);
     }
 
@@ -1320,7 +1337,116 @@
     location.href = finalQueue[0];
   }
 
+  // ── Phase 2: company-site applications. The hunt tab opens each queued job's "Apply on company site" button;
+  // background.js adopts the new tab, content.js fills + auto-submits there, and we poll the outcome here.
+  // naukri_main.js (page world) reports every window.open(url): the background keeps it in case the pop-up is blocked
+  window.addEventListener('nf-open', (e) => { try { chrome.runtime.sendMessage({ type: 'ext_cap', url: String(e.detail || '') }); } catch {} });
+  const EXT_POLL_MS = 3000, EXT_MAX_MS = 330000;
+  const bgMsg = (m) => new Promise(res => { try { chrome.runtime.sendMessage(m, r => res(chrome.runtime.lastError ? null : r)); } catch { res(null); } });
+
+  async function extNext(h, results) {
+    const ext = h.external || [];
+    const next = (h.extIdx || 0) + 1;
+    if (next >= ext.length) {
+      const c = {}; results.forEach(r => { c[r] = (c[r] || 0) + 1; });
+      huntLog('OK', `Hunt complete! Naukri ${(h.applied || []).length}/${(h.queue || []).length} applied · company sites: ` +
+        (Object.entries(c).map(([k, v]) => `${v} ${k}`).join(', ') || 'none'));
+      await putHunt({ active: false, phase: 'done', extResults: results });
+      initPanel(); renderPanel('Hunt complete!');
+      return;
+    }
+    await putHunt({ extIdx: next, extStarted: -1, extResults: results });
+    huntLog('INFO', `Next company site → ${next + 1}/${ext.length}: ${ext[next].title || ''}`);
+    initPanel(); renderPanel(`Company sites: ${next + 1}/${ext.length}…`);
+    await sleep(1500);
+    location.href = ext[next].url;
+  }
+
+  async function huntDoExternal(h) {
+    const ext = h.external || [];
+    const idx = h.extIdx || 0;
+    const item = ext[idx];
+    const results = h.extResults || [];
+    if (!item) { await extNext({ ...h, extIdx: ext.length }, results); return; }
+    const tag = `Company site ${idx + 1}/${ext.length}`;
+    initPanel(); renderPanel(`${tag}: ${(item.title || '').slice(0, 36)}`);
+    const resuming = h.extStarted === idx && h.extResume === idx;   // the click redirected this tab; background sent it back
+    if (h.extStarted === idx && !resuming) {      // this page was reloaded after we already clicked: don't open a second tab
+      huntLog('WARN', `${tag}: page reloaded mid-apply — skipping`);
+      results.push('lost');
+      await bgMsg({ type: 'ext_finish', status: 'lost', jobUrl: item.url, title: item.title, state: {}, note: 'hunt page reloaded' }).catch(() => {});
+      await extNext(h, results); return;
+    }
+    if (resuming) huntLog('INFO', `${tag}: the button redirected this tab — company site reopened in its own tab`);
+    if (!resuming) {
+    await sleep(2500);
+    let btn = null;
+    for (let i = 0; i < 6 && !btn; i++) {
+      btn = document.querySelector('#company-site-button')
+        || [...document.querySelectorAll('a,button')].find(b => /\bapply on\b/i.test(b.textContent));
+      if (!btn) await sleep(1000);
+    }
+    if (!btn) {
+      huntLog('WARN', `${tag}: no "Apply on company site" button any more — skipping`, { job_url: item.url });
+      results.push('notab');
+      await extNext(h, results); return;
+    }
+    await putHunt({ extStarted: idx });
+    // What did we match? (logged so a wrong match is visible)
+    const a = btn.tagName === 'A' ? btn : btn.closest('a');
+    let href = a ? (a.getAttribute('href') || '') : (btn.getAttribute('data-href') || btn.getAttribute('data-url') || '');
+    try { href = href ? new URL(href, location.href).href : ''; } catch { href = ''; }
+    huntLog('INFO', `${tag}: button <${btn.tagName.toLowerCase()}${btn.id ? '#' + btn.id : ''}> "${(btn.textContent || '').trim().slice(0, 40)}" href=${href ? href.slice(0, 90) : '(none)'}`);
+    huntLog('INFO', `${tag}: opening company site — ${item.title || item.url}`, { job_url: item.url });
+    let opened = false;
+    // Preferred: open the link from the extension. A script click on the page counts as a pop-up and Chrome blocks it.
+    if (/^https?:/i.test(href) && !href.startsWith(location.href.split('#')[0] + '#')) {
+      const r = await bgMsg({ type: 'ext_open', url: href, jobUrl: item.url, title: item.title });
+      opened = !!(r && r.ok);
+      if (!opened) huntLog('WARN', `${tag}: could not open the link directly (${r && r.error || 'no reply'}) — clicking the button instead`);
+    }
+    if (!opened) {
+      await bgMsg({ type: 'ext_expect', jobUrl: item.url, title: item.title });
+      // One click makes Naukri register the apply, open the company site in a NEW tab (window.open) and send THIS
+      // tab to its confirmation page, which ends this script. background.js adopts the new tab, brings this tab
+      // back to the job page and the hunt resumes below (extResume). Nothing to do here but click and wait.
+      btn.click();
+    }
+    }   // end if (!resuming)
+
+    const t0 = Date.now();
+    let st = { status: 'waiting' }, lastLog = 0;
+    while (Date.now() - t0 < EXT_MAX_MS) {
+      await sleep(EXT_POLL_MS);
+      const cur = await getHunt();
+      if (!cur?.active) { huntLog('INFO', 'Hunt stopped while waiting on a company site'); return; }
+      st = await bgMsg({ type: 'ext_status' }) || { status: 'waiting' };
+      if (!['waiting', 'working'].includes(st.status)) break;
+      if (Date.now() - lastLog > 30000) {     // doubles as the watchdog heartbeat
+        lastLog = Date.now();
+        huntLog('INFO', `${tag}: ${st.host || 'opening'} — filled ${st.filled || 0}, open questions ${st.needs || 0}, consent ${st.consent || 0}`);
+      }
+    }
+    if (['waiting', 'working'].includes(st.status)) st = { ...st, status: 'timeout' };
+    const host = st.host || '';
+    const msgs = {
+      applied:     `${tag}: APPLIED ✓ on ${host}`,
+      review:      `${tag}: filled on ${host} but not submitted (${st.needs || 0} open question(s), ${st.consent || 0} consent) — tab left open for you`,
+      unsupported: `${tag}: ${host || 'site'} is not a supported form — logged the link`,
+      noform:      `${tag}: no application form or Apply button found on ${host || 'the site'} (closed posting or login wall?) — logged the link`,
+      timeout:     `${tag}: timed out on ${host || 'site'} — tab left open`,
+      closed:      `${tag}: tab was closed before it finished`,
+      notab:       `${tag}: clicking the button did not open a company site`,
+    };
+    huntLog(st.status === 'applied' ? 'OK' : 'WARN', msgs[st.status] || `${tag}: ${st.status}`, { job_url: item.url });
+    if (st.status === 'notab') huntLog('WARN', `${tag}: no tab opened. See the "Page shows" line above (a login/continue popup?). If the page showed nothing, Chrome may have blocked a pop-up: allow pop-ups for www.naukri.com at chrome://settings/content/popups.`);
+    results.push(st.status);
+    await bgMsg({ type: 'ext_finish', status: st.status, jobUrl: item.url, title: item.title, state: st });
+    await extNext(h, results);
+  }
+
   async function huntDoJob(h) {
+    if (h.phase === 'external') { await huntDoExternal(h); return; }
     await sleep(2500);
     const idx    = h.idx || 0;
     const queue  = h.queue || [];
@@ -1342,10 +1468,14 @@
       || [...document.querySelectorAll('a,button')]
            .find(b => /\bapply on\b/i.test(b.textContent));
     if (extBtn) {
-      huntLog('INFO', 'External — opening company site', { job_idx: idx + 1, job_total: queue.length });
-      renderPanel(`Hunt ${idx + 1}/${queue.length}: external — opening…`);
-      extBtn.click();
-      await sleep(3000);
+      // Company-site job: don't open it now. Queue it; after every Naukri apply is done the hunt opens these one by one.
+      const cur = await getHunt() || {};
+      const ext = cur.external || [];
+      if (!ext.some(x => x.url === location.href)) ext.push({ url: location.href, title });
+      await putHunt({ external: ext });
+      huntLog('INFO', `Company-site job — queued for after the Naukri applies (${ext.length} queued) [button: <${extBtn.tagName.toLowerCase()}${extBtn.id ? '#' + extBtn.id : ''}> "${(extBtn.textContent || '').trim().slice(0, 40)}"]`, { job_idx: idx + 1, job_total: queue.length });
+      renderPanel(`Hunt ${idx + 1}/${queue.length}: company site — queued`);
+      await sleep(800);
       await huntAdvance(h, applied);
       return;
     }
@@ -1417,6 +1547,15 @@
     const nextIdx = (h.idx || 0) + 1;
     const queue   = h.queue || [];
     if (nextIdx >= queue.length) {
+      const ext = (await getHunt() || {}).external || [];
+      if (ext.length) {
+        huntLog('OK', `Naukri applies done (${applied.length}/${queue.length}). Starting ${ext.length} company-site application(s)…`);
+        await putHunt({ applied, phase: 'external', extIdx: 0, extStarted: -1, extResults: [] });
+        initPanel(); renderPanel(`Company sites: 1/${ext.length}…`);
+        await sleep(1000);
+        location.href = ext[0].url;
+        return;
+      }
       huntLog('OK', `Hunt complete! Applied to ${applied.length}/${queue.length} jobs`);
       await putHunt({ active: false, applied, phase: 'done' });
       initPanel(); renderPanel(`Hunt complete! Applied to ${applied.length} jobs.`);

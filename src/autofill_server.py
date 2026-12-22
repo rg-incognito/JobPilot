@@ -497,13 +497,19 @@ def _atomic_write(path: Path, text: str):
 def _save_qa_cache(cache: dict):
     _atomic_write(_qa_cache_path(), json.dumps(cache, indent=2, ensure_ascii=False))
 
+_REFUSAL_RX = re.compile(
+    r"\bi (can't|cannot|can not|am unable to|am not able to) (answer|determine|say|tell|provide|find|confirm)"
+    r"|\bi (don't|do not) (know|have (enough |any |the )?(information|details|data|record))"
+    r"|\bi have no (information|data|details|record|way)"
+    r"|\bi'?m not (sure|certain|able to (answer|determine|say))"
+    r"|\bnot sure\b|\bunable to (answer|determine)\b|\binsufficient (information|data)\b"
+    r"|\bnot (available|mentioned|specified) in (the|her|his) (profile|resume)\b"
+    r"|\bno information\b|\bnothing in the (profile|resume)\b", re.I)
+
+
 def _is_flagged(answer: str) -> bool:
-    low = answer.lower()
-    return any(ph in low for ph in [
-        "i can't", "i cannot", "i don't", "i'm not", "not sure",
-        "unable to", "not available", "insufficient", "i have no",
-        "not in the", "nothing in", "no information",
-    ])
+    """True when the reply is a refusal / 'cannot answer' rather than an answer (e.g. 'No, I have not worked at X' is an answer)."""
+    return bool(_REFUSAL_RX.search(answer or ""))
 
 
 _CB_LOCK = threading.RLock()            # guards chatbot_needs / chatbot_answers / qa_cache read-modify-write
@@ -570,7 +576,11 @@ def _match_option(ans: str, options: list):
     if len(cands) == 1: return cands[0]
     return None
 
+_META_RX = re.compile(r"\b(her|his|their) (resume|cv|profile)\b|\b(the|this) (resume|cv|candidate|applicant|profile)\b|\b(resume|profile) (lists|shows|states|mentions|does not|doesn't|has no)\b", re.I)
+
+
 def _clean_answer(ans: str, options: list, qtype: str) -> str:
+    """(see below)"""
     """Strip markdown fences / quotes / 'Answer:' labels; map option answers to exact option text; FLAG if impossible."""
     a = (ans or "").strip()
     a = re.sub(r"^```[A-Za-z]*\s*\n?", "", a)
@@ -580,6 +590,13 @@ def _clean_answer(ans: str, options: list, qtype: str) -> str:
     if len(a) >= 2 and a[0] == a[-1] and a[0] in "\"'`":
         a = a[1:-1].strip()
     if not a or a.strip().strip(".!").upper() == _FLAG:
+        return _FLAG
+    # Model reasoned out loud and ended with the sentinel ("...Per the rules, that means FLAG.\n\nFLAG"): still a flag
+    if re.search(r"(^|\n)\s*\**FLAG\**\s*[.!]?\s*$", a) and (len(a) > 40 or "\n" in a):
+        return _FLAG
+    # The model talked ABOUT the applicant instead of answering as them ("Her resume lists ...", "the candidate has ..."),
+    # or said Yes while admitting there is no such experience: never send that to a recruiter.
+    if _META_RX.search(a) or re.match(r"^\W*yes\b", a, re.I) and re.search(r"\b(no|not any|without|nothing)\b[^.\n]{0,40}\b(experience|exposure|work)\b[^.\n]{0,30}\b(listed|mentioned|found|in (the |her |his )?(resume|profile))", a, re.I):
         return _FLAG
     if options:
         if qtype == "multi_chips":
@@ -604,6 +621,30 @@ def _store_chatbot_answer(qid: str, answer: str):
         if not isinstance(data, dict): data = {}
         data[qid] = answer
         _atomic_write(CHATBOT_ANSWERS, json.dumps(data, indent=1, ensure_ascii=False))
+
+
+_RESUME_CACHE = {}   # path -> (mtime, text)
+
+
+def _resume_text(pdir) -> str:
+    """Text of the active profile's resume PDF (cached by mtime). Empty string if unavailable."""
+    try:
+        pdfs = sorted(Path(pdir).glob("*.pdf"))
+        if not pdfs:
+            return ""
+        pdf = pdfs[0]
+        mt = pdf.stat().st_mtime
+        hit = _RESUME_CACHE.get(str(pdf))
+        if hit and hit[0] == mt:
+            return hit[1]
+        from pypdf import PdfReader
+        text = "\n".join((pg.extract_text() or "") for pg in PdfReader(str(pdf)).pages).strip()
+        text = re.sub(r"[ \t]+", " ", text)[:6000]
+        _RESUME_CACHE[str(pdf)] = (mt, text)
+        return text
+    except Exception as e:
+        print(f"\033[33m[claude] resume text unavailable: {e!r}\033[0m", flush=True)
+        return ""
 
 
 def _claude_answer_question(qid: str, question: str, options: list, job_id: str, qtype: str = "chips"):
@@ -716,17 +757,26 @@ def _claude_answer_question(qid: str, question: str, options: list, job_id: str,
         if qtype == "multi_chips" else
         "- Options given → reply with ONLY the exact option text that best fits.\n"
     )
+    _rt = _resume_text(pdir) if 'pdir' in locals() else ""
+    resume_block = (f"=== RESUME (full text: the source of truth for employment history, employers, skills, projects) ===\n"
+                    f"{_rt}\n\n") if _rt else ""
     prompt = (
         f"Fill in a job application form field for the applicant whose profile is below.\n"
         f"Output ONLY the answer — a single value or 1-2 sentences. No preamble, no reasoning, no labels.\n\n"
         f"=== APPLICANT PROFILE ===\n{profile_block}\n"
+        f"{resume_block}"
         f"{opts_str}\n\n"
         f"Question: {question}\n\n"
         f"Rules:\n"
         f"{pick_rule}"
         f"- Free text → reply with 1-2 sentences max, truthful, using only the profile above.\n"
         f"- Use the 'Key assumptions' section to answer standard questions confidently.\n"
-        f"- If a question cannot be answered from the profile, reply with the word: FLAG"
+        f"- Employment-history questions (previously/ever employed or worked at <company>, former employee, worked here before): "
+        f"answer from the RESUME work experience. If the company appears there (current OR past employer) the answer is Yes "
+        f"(for free text say so briefly, e.g. 'Yes, currently at <company>'). If it is not listed anywhere in the resume the answer is "
+        f"No (for free text: 'No, I have not worked at <company>'). Never reply FLAG for these questions.\n"
+        f"- Skills/experience questions: answer from the profile and RESUME only; never claim a skill or years that are not there.\n"
+        f"- If a question cannot be answered from the profile and resume, reply with the word: FLAG"
     )
     print(f"\033[36m[claude] → [{qid[:8]}] profile={name} | Q: {question[:70]}\033[0m", flush=True)
     if options:
@@ -850,6 +900,44 @@ def hunt_log(body):
         print(f'{_ANSI["INFO"]}{ts} {prefix} HTML saved → {fname.name}{_RESET}', flush=True)
 
 
+_HUNT_SCHED = {}   # published by the extension: {enabled, intervalMins, nextRun (epoch ms), running, updated}
+
+
+def _set_hunt_schedule(body):
+    if not isinstance(body, dict):
+        return
+    def num(v):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    _HUNT_SCHED.clear()
+    _HUNT_SCHED.update({"enabled": bool(body.get("enabled")), "intervalMins": num(body.get("intervalMins")),
+                        "nextRun": num(body.get("nextRun")), "running": bool(body.get("running")),
+                        "updated": int(time.time() * 1000)})
+
+
+def save_ext_result(body):
+    """A company-site application opened from Naukri finished (or stopped): log it + append data/ext_apply_log.csv."""
+    import csv
+    from datetime import datetime
+    if not isinstance(body, dict):
+        return False
+    def clip(v, n=300):
+        return re.sub(r"[\r\n,]+", " ", str(v or ""))[:n].strip()
+    status = clip(body.get("status"), 20)
+    if status not in ("applied", "review", "unsupported", "noform", "timeout", "closed", "notab", "lost"):
+        return False
+    row = [datetime.now().strftime("%Y-%m-%d %H:%M"), status, clip(body.get("host"), 80), clip(body.get("title"), 120),
+           clip(body.get("url"), 300), clip(body.get("naukri_url"), 300), clip(body.get("note"), 120)]
+    led = ROOT / "data" / "ext_apply_log.csv"
+    with _CB_LOCK:
+        new = not led.exists()
+        with open(led, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["when", "status", "host", "title", "company_url", "naukri_url", "note"])
+            w.writerow(row)
+    return True
+
+
 _LOGS_PAGE_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -882,6 +970,9 @@ h1{font:600 15px system-ui,sans-serif;color:#f1f5f9;margin-bottom:4px}
 .OK{color:#22c55e}.WAIT{color:#fb923c}.ERR{color:#f87171}.Q{color:#38bdf8}
 .INFO{color:#94a3b8}.SKIP{color:#a78bfa}
 .empty{color:#8b9bb0;text-align:center;padding:40px;font:13px system-ui}
+.sched{margin:6px 12px;padding:8px 12px;border-radius:8px;background:#16202e;border:1px solid #2b3a4f;color:#c9d6e6;font:13px system-ui}
+.sched b{color:#fff;font-variant-numeric:tabular-nums;font-size:15px}
+.sched.run{border-color:#2e7d4f;color:#8be0b0}.sched.off{color:#8b9bb0}
 </style>
 </head>
 <body>
@@ -891,6 +982,7 @@ h1{font:600 15px system-ui,sans-serif;color:#f1f5f9;margin-bottom:4px}
   <a href="#" onclick="rows=[];render();return false">clear view</a> &nbsp;&middot;&nbsp;
   <a href="/review">Q&amp;A cache</a>
 </div>
+<div id="sched" class="sched">Scheduler: loading…</div>
 <div class="toolbar">
   <button class="filter-btn on" data-src="all"   onclick="setFilter('all',this)">All</button>
   <button class="filter-btn"   data-src="server"    onclick="setFilter('server',this)">Server</button>
@@ -922,6 +1014,28 @@ async function poll() {
     if (typeof newSeq === 'number') seq = newSeq;
   } catch {} finally { busy = false; }
 }
+let sched = null;
+async function loadSched() {
+  try { const r = await fetch('/hunt_schedule', {cache: 'no-store'}); if (r.ok) sched = await r.json(); } catch {}
+}
+function fmt(ms) {
+  const t = Math.max(0, Math.round(ms / 1000)), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = t % 60;
+  const p = n => String(n).padStart(2, '0');
+  return (h ? h + ':' + p(m) : m) + ':' + p(s);
+}
+function tickSched() {
+  const el = document.getElementById('sched');
+  if (!sched || !sched.updated) { el.className = 'sched off'; el.textContent = 'Scheduler: no data from the extension yet (reload JobFill, then toggle Auto-hunt)'; return; }
+  const every = sched.intervalMins ? (sched.intervalMins < 60 ? sched.intervalMins + ' min' : (sched.intervalMins / 60) + ' h') : '?';
+  if (!sched.enabled) { el.className = 'sched off'; el.textContent = 'Auto-hunt schedule is OFF'; return; }
+  if (sched.running) { el.className = 'sched run'; el.innerHTML = '\u25B6 Hunt running now \u00B7 schedule every ' + every; return; }
+  if (!sched.nextRun) { el.className = 'sched off'; el.textContent = 'Auto-hunt every ' + every + ' \u00B7 next run time unknown'; return; }
+  const left = sched.nextRun - Date.now();
+  el.className = 'sched';
+  el.innerHTML = left > 0 ? '\u23F1 Next hunt in <b>' + fmt(left) + '</b> \u00B7 every ' + every
+                          : '\u23F1 Next hunt due now \u00B7 every ' + every + ' (waiting for the extension alarm)';
+}
+loadSched().then(tickSched); setInterval(loadSched, 5000); setInterval(tickSched, 1000);
 function render() {
   const q = (document.getElementById('search').value || '').toLowerCase();
   const filtered = rows.filter(e =>
@@ -1146,7 +1260,7 @@ class H(BaseHTTPRequestHandler):
             if origin and not origin.startswith(("chrome-extension://", "http://127.0.0.1", "http://localhost")):
                 return False
             return True
-        if self.path.startswith("/hunt_log") or self.path.startswith("/save_debug") \
+        if self.path.startswith("/hunt_log") or self.path.startswith("/hunt_schedule") or self.path.startswith("/save_debug") \
                 or self.path.startswith("/chatbot_question") or self.path.startswith("/chatbot_answer") \
                 or self.path.startswith("/profiles") or self.path.startswith("/active_profile") \
                 or self.path.startswith("/switch_profile") or self.path.startswith("/active_profile_data") \
@@ -1182,7 +1296,7 @@ class H(BaseHTTPRequestHandler):
         """CORS preflight for /hunt_log (called from naukri.com page context)."""
         if not self.headers.get("Host", "") in ALLOWED_HOSTS:
             self.send_response(403); self.end_headers(); return
-        if self.path.startswith("/hunt_log") or self.path.startswith("/save_debug") \
+        if self.path.startswith("/hunt_log") or self.path.startswith("/hunt_schedule") or self.path.startswith("/save_debug") \
                 or self.path.startswith("/chatbot_question") or self.path.startswith("/chatbot_answer") \
                 or self.path.startswith("/qa_") or self.path.startswith("/review") \
                 or self.path.startswith("/logs") or self.path.startswith("/log_stream"):
@@ -1241,6 +1355,8 @@ class H(BaseHTTPRequestHandler):
         if self.path.startswith("/active_profile"):
             _, active = list_profiles()
             return self._send(200, {"active": active})
+        if self.path.startswith("/hunt_schedule"):
+            return self._send(200, dict(_HUNT_SCHED), cors=True)
         if self.path.startswith("/log_stream"):
             from urllib.parse import parse_qs, urlparse as _up
             try:
@@ -1329,8 +1445,13 @@ class H(BaseHTTPRequestHandler):
                 return self._send(200, {"learned": save_learned(body)})
             if self.path.startswith("/applied"):
                 return self._send(200, {"applied": mark_applied(body)})
+            if self.path.startswith("/ext_result"):
+                return self._send(200, {"ok": save_ext_result(body)})
             if self.path.startswith("/chatbot_question"):
                 return self._send(200, {"id": save_chatbot_question(body)}, cors=True)
+            if self.path.startswith("/hunt_schedule"):
+                _set_hunt_schedule(body)
+                return self._send(200, {"ok": True}, cors=True)
             if self.path.startswith("/hunt_log"):
                 hunt_log(body)
                 return self._send(200, {"ok": True}, cors=True)

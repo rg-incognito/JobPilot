@@ -870,16 +870,21 @@
     S.autoT = setTimeout(() => {
       const rep = S.report;
       if (!rep || S.running || S.autoSubmitted || !alive() || !S.ctx || S.ctx.autosubmit !== true) return;
-      const blockers = rep.needs.length + rep.consent.filter((c) => c.required).length;
+      // Unattended company-site submits (ctx.ext) never go out with a "my answers are true / I certify / I declare" box
+      // that the filler ticked: that declaration is the user's to make, so the tab is left open for review instead.
+      const CERT_RX = /true|accurate|correct|truthful|certif|declare|attest|to the best of my knowledge/i;
+      const certTicked = S.ctx.ext ? rep.acked.filter((a) => CERT_RX.test(a.label || "")).length : 0;
+      const blockers = rep.needs.length + rep.consent.filter((c) => c.required).length + certTicked;
       const btn = submitButton();
       if (blockers || !btn || visibleCaptcha() || rep.filled.length < 3) {
-        console.info("[JobFill] auto-submit waiting", { needs: rep.needs.length, consent: rep.consent.length, btn: !!btn });
+        console.info("[JobFill] auto-submit waiting", { needs: rep.needs.length, consent: rep.consent.length, certTicked, btn: !!btn });
         return;
       }
       S.autoSubmitted = true;
       if (S.host) S.host.style.display = "none";          // the panel can cover the button
       console.info("[JobFill] auto-submitting (form verified, 0 open questions)");
       btn.scrollIntoView({ block: "center" });
+      if (S.ctx.ext) send({ type: "ext_submit" });       // tells the Naukri hunt we clicked Submit (it waits for the confirmation)
       btn.click();
       watchApplied(120000, true);
       // validation errors or a challenge: show the panel again for Rohit
@@ -934,8 +939,9 @@
   // After Rohit clicks Submit, watch for the ATS confirmation and tell the server, which marks the job "applied".
   const APPLIED_RX = /thank(s| you)[^.\n]{0,40}(appl|interest|submitting)|application (has been |was )?(successfully )?(submitted|received|sent)|we('ve| have) received your application|successfully submitted|your application is (complete|on its way)/i;
   function watchApplied(ms, auto = false) {
-    if (S.appliedSent || !S.ctx || !S.ctx.job) return;
-    if (auto) { try { sessionStorage.setItem("jobfill_auto", S.ctx.job.job_id); } catch (e) { /* ok */ } }
+    if (S.appliedSent || !S.ctx || (!S.ctx.job && !S.ctx.ext)) return;
+    const jid = (S.ctx.job && S.ctx.job.job_id) || "ext";
+    if (auto) { try { sessionStorage.setItem("jobfill_auto", jid); } catch (e) { /* ok */ } }
     const t0 = Date.now();
     const tick = () => {
       if (S.appliedSent || !alive()) return;
@@ -943,9 +949,9 @@
       if (APPLIED_RX.test(txt)) {
         S.appliedSent = true;
         let auto = false;
-        try { auto = sessionStorage.getItem("jobfill_auto") === S.ctx.job.job_id; } catch (e) { /* ok */ }
+        try { auto = sessionStorage.getItem("jobfill_auto") === jid; } catch (e) { /* ok */ }
         // close_tab: only tabs JobFill submitted itself are closed after the confirmation
-        send({ type: "applied", payload: { job_id: S.ctx.job.job_id, url: location.href, how: auto ? "jobfill-auto" : "submit-queue" }, close_tab: auto });
+        send({ type: "applied", payload: { job_id: jid, url: location.href, how: auto ? "jobfill-auto" : "submit-queue" }, close_tab: auto });
         console.info("[JobFill] confirmation seen: job marked applied");
         return;
       }
@@ -1038,6 +1044,28 @@
     else if (c === "debug") window.postMessage({ jobfillDebug: { touchedLabels: [...S.touchedLabels], trace: S.trace || null, running: S.running } }, "*");
   });
 
+  // Company-site tab opened by the Naukri hunt that shows a job description with an "Apply" button before the form
+  // (Workday and similar single-page apps draw the button late): retry for ~30 s, click it once, then the normal
+  // fill takes over when the form appears. Top frame only, hunt tabs only (ctx.ext).
+  async function landingApply() {
+    if (S.landingTried || window.top !== window) return;
+    S.landingTried = true;
+    try { if (!S.ctx) await getContext(); } catch (e) { return; }
+    if (!S.ctx || !S.ctx.ext) return;
+    const vis = (b) => b && b.offsetParent !== null && !b.disabled;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 1500));
+      if (S.dead || !alive()) return;
+      if (looksLikeApplication(collect())) return;               // the form is already here
+      const btn = [...document.querySelectorAll("a, button, [role=button]")].filter(vis)
+        .find((b) => /^(easy |quick )?apply( now| for this (job|position|role)| to this (job|position|role)| for job)?$/i.test(norm(b.textContent || b.value || b.getAttribute("aria-label") || "")));
+      if (btn) { console.info("[JobFill] landing page: clicking Apply"); btn.scrollIntoView({ block: "center" }); btn.click(); return; }
+    }
+    console.info("[JobFill] landing page: no Apply button found");
+    // No form and no Apply button after 30 s (a closed posting, a login wall, a custom page): tell the hunt to move on
+    if (!looksLikeApplication(collect())) send({ type: "ext_noform" });
+  }
+
   let timer = null;
   const obs = new MutationObserver(() => {
     if (S.dead || !S.auto || S.runs > 40) return;
@@ -1066,6 +1094,7 @@
     if (!auto) return;
     whenSettled(() => {
       run();
+      landingApply();
       obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "class", "hidden", "disabled", "aria-hidden"] });
       // Greenhouse / Lever confirm on a new page (".../confirmation", ".../thanks")
       if (/confirm|thank|success|submitted/i.test(location.href)) setTimeout(() => watchApplied(15000), 3000);
